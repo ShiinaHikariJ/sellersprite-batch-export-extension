@@ -154,7 +154,7 @@ async function prepareDownloadBatch(tasks, rawFolder) {
   finally { downloadRunning = false; }
   const batch = {
     key, folder, startedAt: new Date().toISOString(),
-    baseline: rows.map((row) => row.name), downloaded: {},
+    baseline: rows.map((row) => row.name), baselineComplete: true, downloaded: {},
   };
   await chrome.storage.local.set({ downloadBatch: batch });
   return batch;
@@ -228,6 +228,18 @@ function expectedExports(tasks, records, batch) {
   return counts;
 }
 
+function batchStartedMinute(batch) {
+  const date = new Date(batch.startedAt);
+  if (Number.isNaN(date.getTime())) throw new Error("导出任务开始时间无效。");
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function newBatchRow(row, batch, baseline) {
+  if (baseline.has(row.name) || !row.createdAt) return false;
+  const startedMinute = batchStartedMinute(batch);
+  return batch.baselineComplete ? row.createdAt >= startedMinute : row.createdAt > startedMinute;
+}
+
 function matchTasksToExports(tasks, records, batch, rows) {
   const baseline = new Set(batch.baseline);
   const byMonth = new Map();
@@ -239,7 +251,7 @@ function matchTasksToExports(tasks, records, batch, rows) {
   }
   const matched = new Map();
   for (const [month, submissions] of byMonth) {
-    const candidates = rows.filter((row) => !baseline.has(row.name) && exportMonth(row.name) === month);
+    const candidates = rows.filter((row) => newBatchRow(row, batch, baseline) && exportMonth(row.name) === month);
     // Extra records from a manual or concurrent export make the keyword association ambiguous.
     if (candidates.length !== submissions.length) continue;
     submissions.sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
@@ -270,11 +282,17 @@ async function runDownloads(tasks, batch) {
     const deadline = Date.now() + 20 * 60 * 1000;
     while (!stopRequested && Date.now() < deadline) {
       const rows = await scanExportRows();
+      if (!batch.baselineComplete) {
+        const minute = batchStartedMinute(batch);
+        if (rows.some((row) => !baseline.has(row.name) && row.createdAt === minute && counts.has(exportMonth(row.name)))) {
+          throw new Error("旧版只记录了第一页；开始时同一分钟的文件无法安全区分。请用「选择此前的导出文件」手动勾选下载。");
+        }
+      }
       const selected = [];
       let found = 0;
       for (const [month, count] of counts) {
         const candidates = rows
-          .filter((row) => !baseline.has(row.name) && exportMonth(row.name) === month)
+          .filter((row) => newBatchRow(row, batch, baseline) && exportMonth(row.name) === month)
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         found += Math.min(candidates.length, count);
         if (candidates.length < count) continue;

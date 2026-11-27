@@ -64,6 +64,19 @@ test("只统计本次开始后新提交的任务", () => {
   assert.equal(result.get("2025-02"), 1);
 });
 
+test("旧版只记录第一页时排除开始前和同一分钟的历史文件", () => {
+  const { context } = harness();
+  context.sample = {
+    batch: { startedAt: new Date(2026, 10, 27, 16, 1, 30).toISOString() },
+    baseline: new Set(),
+  };
+  assert.equal(vm.runInContext('newBatchRow({name:"a",createdAt:"2026-11-27 16:00"},sample.batch,sample.baseline)', context), false);
+  assert.equal(vm.runInContext('newBatchRow({name:"a",createdAt:"2026-11-27 16:01"},sample.batch,sample.baseline)', context), false);
+  assert.equal(vm.runInContext('newBatchRow({name:"a",createdAt:"2026-11-27 16:02"},sample.batch,sample.baseline)', context), true);
+  context.sample.batch.baselineComplete = true;
+  assert.equal(vm.runInContext('newBatchRow({name:"a",createdAt:"2026-11-27 16:01"},sample.batch,sample.baseline)', context), true);
+});
+
 test("同月导出按提交顺序对应关键词，出现额外记录则不误标", () => {
   const { context } = harness();
   const tasks = [

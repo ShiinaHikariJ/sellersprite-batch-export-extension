@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "卖家精灵批量导出",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "在已登录的卖家精灵查竞品页面，按关键词和月份逐项提交后台导出。",
   "permissions": ["storage", "tabs", "scripting", "downloads"],
   "host_permissions": ["https://www.sellersprite.com/*"],
