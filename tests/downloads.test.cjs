@@ -40,6 +40,19 @@ test("Chrome 下载事件将文件路由到选定子文件夹", () => {
   assert.equal(suggestion.conflictAction, "uniquify");
 });
 
+test("自动下载的文件名包含关键词和品牌，并清理 Windows 禁用字符", () => {
+  const { context, events } = harness();
+  const base = vm.runInContext(`taskFileBase(
+    {name:"Competitor-US-2025.06-123"},
+    {keywords:["smart light bar", "TV/light bar"], brand:"Govee:US"}
+  )`, context);
+  assert.equal(base, "Competitor-US-2025.06-123__关键词-smart light bar + TV_light bar__品牌-Govee_US");
+  vm.runInContext(`pendingDownload = { name: ${JSON.stringify(base)}, folder: "卖家精灵/测试", id: null, routed: false }`, context);
+  let suggestion;
+  events.determine({ id: 12, filename: "C:\\Downloads\\source.xlsx" }, (value) => { suggestion = value; });
+  assert.equal(suggestion.filename, `卖家精灵/测试/${base}.xlsx`);
+});
+
 test("只统计本次开始后新提交的任务", () => {
   const { context } = harness();
   const result = vm.runInContext(`expectedExports(
@@ -49,4 +62,29 @@ test("只统计本次开始后新提交的任务", () => {
   )`, context);
   assert.equal(result.get("2025-01"), undefined);
   assert.equal(result.get("2025-02"), 1);
+});
+
+test("同月导出按提交顺序对应关键词，出现额外记录则不误标", () => {
+  const { context } = harness();
+  const tasks = [
+    { id: "a", month: "2025-06", keyword: "smart light bar" },
+    { id: "b", month: "2025-06", keyword: "tv light bar" },
+  ];
+  const records = {
+    a: { status: "submitted", updatedAt: "2026-11-27T08:01:00.000Z" },
+    b: { status: "submitted", updatedAt: "2026-11-27T08:02:00.000Z" },
+  };
+  const batch = { startedAt: "2026-11-27T08:00:00.000Z", baseline: ["Competitor-US-2025.06-100"] };
+  const rows = [
+    { name: "Competitor-US-2025.06-102", createdAt: "2026-11-27 16:02" },
+    { name: "Competitor-US-2025.06-101", createdAt: "2026-11-27 16:01" },
+    { name: "Competitor-US-2025.06-100", createdAt: "2026-11-27 15:00" },
+  ];
+  context.sample = { tasks, records, batch, rows };
+  const matched = vm.runInContext("matchTasksToExports(sample.tasks, sample.records, sample.batch, sample.rows)", context);
+  assert.equal(matched.get("Competitor-US-2025.06-101").id, "a");
+  assert.equal(matched.get("Competitor-US-2025.06-102").id, "b");
+  rows.push({ name: "Competitor-US-2025.06-103", createdAt: "2026-11-27 16:03" });
+  const ambiguous = vm.runInContext("matchTasksToExports(sample.tasks, sample.records, sample.batch, sample.rows)", context);
+  assert.equal(ambiguous.size, 0);
 });

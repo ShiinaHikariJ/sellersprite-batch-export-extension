@@ -17,6 +17,21 @@ function downloadFolder(raw) {
   return parts.join("/");
 }
 
+function safeFilePart(value) {
+  return String(value).normalize("NFKC")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+    .replace(/\s+/g, " ").replace(/^[. ]+|[. ]+$/g, "") || "未命名";
+}
+
+function taskFileBase(row, task) {
+  const keywords = task.keywords?.length ? task.keywords : task.keyword ? [task.keyword] : [];
+  const label = keywords.length ? `关键词-${keywords.join(" + ")}` : "仅品牌";
+  const detail = safeFilePart(`${label}${task.brand ? `__品牌-${task.brand}` : ""}`);
+  const limit = 170;
+  const suffix = detail.length > limit ? `__${keywords.length}词` : "";
+  return `${row.name}__${detail.slice(0, limit - suffix.length).replace(/[. ]+$/g, "")}${suffix}`;
+}
+
 async function waitExportTab(tabId) {
   const deadline = Date.now() + 45000;
   while (Date.now() < deadline) {
@@ -131,7 +146,7 @@ chrome.downloads.onChanged.addListener((change) => {
   }
 });
 
-async function downloadOne(row, folder) {
+async function downloadOne(row, folder, name = row.name) {
   if (stopRequested) throw new Error("已终止。");
   const tabId = await ensureExportTab();
   let resolveDownload;
@@ -141,7 +156,7 @@ async function downloadOne(row, folder) {
     rejectDownload = reject;
   });
   const pending = {
-    name: row.name, folder, id: null, routed: false,
+    name, folder, id: null, routed: false,
     resolve: resolveDownload, reject: rejectDownload,
   };
   pendingDownload = pending;
@@ -167,6 +182,28 @@ function expectedExports(tasks, records, batch) {
   return counts;
 }
 
+function matchTasksToExports(tasks, records, batch, rows) {
+  const baseline = new Set(batch.baseline);
+  const byMonth = new Map();
+  for (const task of tasks) {
+    const record = records[task.id];
+    if (record?.status !== "submitted" || record.updatedAt < batch.startedAt) continue;
+    if (!byMonth.has(task.month)) byMonth.set(task.month, []);
+    byMonth.get(task.month).push({ task, submittedAt: record.updatedAt });
+  }
+  const matched = new Map();
+  for (const [month, submissions] of byMonth) {
+    const candidates = rows.filter((row) => !baseline.has(row.name) && exportMonth(row.name) === month);
+    // Extra records from a manual or concurrent export make the keyword association ambiguous.
+    if (candidates.length !== submissions.length) continue;
+    submissions.sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+    candidates.sort((a, b) => a.createdAt.localeCompare(b.createdAt) ||
+      Number(a.name.match(/-(\d+)$/)?.[1] || 0) - Number(b.name.match(/-(\d+)$/)?.[1] || 0));
+    candidates.forEach((row, index) => matched.set(row.name, submissions[index].task));
+  }
+  return matched;
+}
+
 function exportMonth(name) {
   if (name.includes("Last-30-days")) return RECENT;
   const match = name.match(/Competitor-US-(\d{4})\.(\d{2})-/i);
@@ -188,26 +225,35 @@ async function runDownloads(tasks, batch) {
     while (!stopRequested && Date.now() < deadline) {
       const rows = await scanExportRows();
       const selected = [];
+      let found = 0;
       for (const [month, count] of counts) {
         const candidates = rows
           .filter((row) => !baseline.has(row.name) && exportMonth(row.name) === month)
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        found += Math.min(candidates.length, count);
+        if (candidates.length < count) continue;
         selected.push(...candidates.slice(0, count));
       }
+      const matched = matchTasksToExports(tasks, records, batch, rows);
       for (const row of selected) {
         if (stopRequested) break;
         if (!row.complete || batch.downloaded[row.name]) continue;
-        setStatus(`正在下载 ${row.name} 到 Chrome 下载目录/${batch.folder}……`);
-        const filename = await downloadOne(row, batch.folder);
+        const task = matched.get(row.name);
+        const name = task ? taskFileBase(row, task) : row.name;
+        setStatus(`正在下载 ${name} 到 Chrome 下载目录/${batch.folder}……`);
+        const filename = await downloadOne(row, batch.folder, name);
         batch.downloaded[row.name] = filename;
+        batch.named ||= {};
+        batch.named[row.name] = Boolean(task);
         await chrome.storage.local.set({ downloadBatch: batch });
       }
       const done = selected.filter((row) => batch.downloaded[row.name]).length;
       if (selected.length >= total && done >= total) {
-        setStatus(`全部完成：已提交 ${total} 个新导出，已下载 ${done} 个文件到 Chrome 下载目录/${batch.folder}。`);
+        const named = selected.filter((row) => batch.named?.[row.name]).length;
+        setStatus(`全部完成：已下载 ${done} 个文件到 Chrome 下载目录/${batch.folder}。${named < done ? `其中 ${done - named} 个因同月记录无法准确对应关键词，保留原文件名。` : "文件名已包含查询关键词。"}`);
         return;
       }
-      setStatus(`等待后台生成文件：本次 ${total} 个导出，已找到 ${selected.length} 个，已下载 ${done} 个。`);
+      setStatus(`等待后台生成文件：本次 ${total} 个导出，已找到 ${found} 个，已下载 ${done} 个。`);
       for (let second = 0; second < 15 && !stopRequested; second++) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
