@@ -88,3 +88,65 @@ test("同月导出按提交顺序对应关键词，出现额外记录则不误�
   const ambiguous = vm.runInContext("matchTasksToExports(sample.tasks, sample.records, sample.batch, sample.rows)", context);
   assert.equal(ambiguous.size, 0);
 });
+
+test("扫描第二页后能回到第二页下载第 11 条", async () => {
+  const page0 = "https://www.sellersprite.com/v2/export-log";
+  const page1 = `${page0}?startIndex=10&pageSize=10`;
+  const tab = { id: 7, url: page0, status: "complete" };
+  const updates = new Set();
+  const downloads = {};
+  const visited = [];
+  const rows0 = Array.from({ length: 10 }, (_, index) => ({ name: `Competitor-US-2025.01-${100 + index}`, complete: true }));
+  const rows1 = [{ name: "Competitor-US-2025.01-110", complete: true }];
+  const finishNavigation = () => queueMicrotask(() => {
+    tab.status = "complete";
+    for (const listener of updates) listener(tab.id, { status: "complete" });
+  });
+  const element = { addEventListener() {} };
+  const context = vm.createContext({
+    document: { getElementById: () => element },
+    resumeDownloadsButton: element,
+    stopRequested: false,
+    setStatus() {},
+    chrome: {
+      runtime: { onMessage: { addListener() {} } },
+      tabs: {
+        async create() { return tab; },
+        async get() { return tab; },
+        async reload() { tab.status = "loading"; finishNavigation(); },
+        async update(id, options) { tab.url = options.url; tab.status = "loading"; visited.push(tab.url); finishNavigation(); },
+        onUpdated: { addListener(fn) { updates.add(fn); }, removeListener(fn) { updates.delete(fn); } },
+        async sendMessage(id, message) {
+          if (message.type === "readExportPage") {
+            return { items: tab.url === page0 ? rows0 : rows1, nextUrl: tab.url === page0 ? page1 : null, pageUrl: tab.url };
+          }
+          if (message.type === "downloadExport") {
+            assert.equal(tab.url, page1);
+            assert.equal(message.name, rows1[0].name);
+            queueMicrotask(() => {
+              downloads.determine({ id: 12, filename: "source.xlsx" }, () => {});
+              downloads.changed({ id: 12, state: { current: "complete" } });
+            });
+            return { clicked: true };
+          }
+          throw new Error(`Unexpected message: ${message.type}`);
+        },
+      },
+      scripting: { async executeScript() {} },
+      downloads: {
+        onCreated: { addListener(fn) { downloads.created = fn; } },
+        onDeterminingFilename: { addListener(fn) { downloads.determine = fn; } },
+        onChanged: { addListener(fn) { downloads.changed = fn; } },
+      },
+    },
+    RECENT: "最近30天",
+    URL, setTimeout, clearTimeout, setInterval, clearInterval, Date, console,
+  });
+  vm.runInContext(source, context);
+  const rows = await vm.runInContext("scanExportRows()", context);
+  assert.equal(rows.length, 11);
+  assert.equal(rows[10].pageUrl, page1);
+  assert.deepEqual(visited, [page1]);
+  const saved = await vm.runInContext('downloadOne(sampleRow, "卖家精灵/测试")', Object.assign(context, { sampleRow: rows[10] }));
+  assert.equal(saved, `卖家精灵/测试/${rows1[0].name}.xlsx`);
+});

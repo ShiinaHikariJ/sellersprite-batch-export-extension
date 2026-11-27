@@ -32,13 +32,14 @@ function taskFileBase(row, task) {
   return `${row.name}__${detail.slice(0, limit - suffix.length).replace(/[. ]+$/g, "")}${suffix}`;
 }
 
-async function waitExportTab(tabId) {
+async function waitExportTab(tabId, expectedUrl = null) {
   const deadline = Date.now() + 45000;
   while (Date.now() < deadline) {
     if (stopRequested) throw new Error("已终止。");
     const tab = await chrome.tabs.get(tabId);
     if (tab.status === "complete") {
       if (!tab.url?.includes("/v2/export-log")) throw new Error("「我的导出」没有打开，请确认已登录卖家精灵。");
+      if (expectedUrl && tab.url !== expectedUrl) throw new Error("「我的导出」跳转到了其他页面。");
       await chrome.scripting.executeScript({ target: { tabId }, files: ["export-log.js"] });
       return;
     }
@@ -65,28 +66,72 @@ async function closeExportTab() {
   await chrome.tabs.remove(tabId).catch(() => {});
 }
 
-async function scanExportRows() {
-  const tabId = await ensureExportTab();
+async function navigateExportTab(tabId, url, refresh = false) {
+  const target = new URL(url);
+  if (target.origin !== "https://www.sellersprite.com" || target.pathname !== "/v2/export-log") {
+    throw new Error("导出列表翻页地址无效。");
+  }
+  const current = await chrome.tabs.get(tabId);
+  if (!refresh && current.url === target.href && current.status === "complete") {
+    await waitExportTab(tabId, target.href);
+    return;
+  }
+  let cancelNavigation;
   const loaded = new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
+    function cleanup() {
+      clearTimeout(timeout);
+      clearInterval(cancelCheck);
       chrome.tabs.onUpdated.removeListener(listener);
-      reject(new Error("「我的导出」刷新超时。"));
+    }
+    cancelNavigation = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const timeout = setTimeout(() => {
+      cancelNavigation(new Error("「我的导出」翻页超时。"));
     }, 45000);
+    const cancelCheck = setInterval(() => {
+      if (!stopRequested) return;
+      cancelNavigation(new Error("已终止。"));
+    }, 150);
     function listener(updatedTabId, change) {
       if (updatedTabId !== tabId || change.status !== "complete") return;
-      clearTimeout(timeout);
-      chrome.tabs.onUpdated.removeListener(listener);
+      cleanup();
       resolve();
     }
     chrome.tabs.onUpdated.addListener(listener);
   });
-  await chrome.tabs.reload(tabId);
+  try {
+    if (current.url === target.href) await chrome.tabs.reload(tabId);
+    else await chrome.tabs.update(tabId, { url: target.href });
+  } catch (error) {
+    cancelNavigation(error);
+    await loaded;
+  }
   await loaded;
-  await waitExportTab(tabId);
-  const result = await chrome.tabs.sendMessage(tabId, { type: "scanExports" });
-  if (result?.error) throw new Error(result.error);
-  if (!Array.isArray(result?.items)) throw new Error("无法读取「我的导出」列表。");
-  return result.items;
+  await waitExportTab(tabId, target.href);
+}
+
+async function scanExportRows() {
+  const tabId = await ensureExportTab();
+  await navigateExportTab(tabId, EXPORT_LOG_URL, true);
+  const all = new Map();
+  const visited = new Set();
+  let url = EXPORT_LOG_URL;
+  for (let page = 0; page < 30; page++) {
+    if (stopRequested) throw new Error("已终止。");
+    if (visited.has(url)) throw new Error("导出列表分页出现循环。");
+    visited.add(url);
+    if (page) await navigateExportTab(tabId, url);
+    const result = await chrome.tabs.sendMessage(tabId, { type: "readExportPage" });
+    if (result?.error) throw new Error(result.error);
+    if (!Array.isArray(result?.items) || result.pageUrl !== url) throw new Error("无法读取「我的导出」当前页。");
+    for (const row of result.items) all.set(row.name, { ...row, page, pageUrl: url });
+    setStatus(`正在扫描「我的导出」：第 ${page + 1} 页，已找到 ${all.size} 条查竞品记录……`);
+    if (!result.nextUrl) return [...all.values()];
+    url = result.nextUrl;
+  }
+  throw new Error("导出列表超过 30 页，请缩小范围后重试。");
 }
 
 function batchKey(tasks) {
@@ -149,6 +194,7 @@ chrome.downloads.onChanged.addListener((change) => {
 async function downloadOne(row, folder, name = row.name) {
   if (stopRequested) throw new Error("已终止。");
   const tabId = await ensureExportTab();
+  await navigateExportTab(tabId, row.pageUrl || EXPORT_LOG_URL);
   let resolveDownload;
   let rejectDownload;
   const completion = new Promise((resolve, reject) => {
@@ -162,7 +208,7 @@ async function downloadOne(row, folder, name = row.name) {
   pendingDownload = pending;
   const timeout = setTimeout(() => rejectDownload(new Error(`${row.name} 没有触发 Chrome 下载。`)), 120000);
   try {
-    const response = await chrome.tabs.sendMessage(tabId, { type: "downloadExport", name: row.name, page: row.page });
+    const response = await chrome.tabs.sendMessage(tabId, { type: "downloadExport", name: row.name });
     if (response?.error || !response?.clicked) throw new Error(response?.error || "没有点击到下载按钮。");
     return await completion;
   } finally {

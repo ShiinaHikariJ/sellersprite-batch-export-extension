@@ -15,7 +15,7 @@ if (!globalThis.__sellerSpriteExportLogLoaded) {
   }
 
   function rows() {
-    return [...document.querySelectorAll(".el-table__row, tbody tr")]
+    return [...document.querySelectorAll(".el-table__row, table tbody tr")]
       .map((element) => {
         const text = element.innerText || "";
         const name = text.match(/Competitor-US-(?:\d{4}\.\d{2}|Last-30-days)-\d+/i)?.[0];
@@ -29,51 +29,31 @@ if (!globalThis.__sellerSpriteExportLogLoaded) {
       .filter(Boolean);
   }
 
-  function pageButton(direction) {
-    return document.querySelector(`.el-pagination .btn-${direction}`);
+  function nextPageUrl() {
+    const link = document.querySelector('.pagination a[aria-label="Next"]');
+    if (!link || link.closest(".disabled, .is-disabled")) return null;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || url.pathname !== "/v2/export-log" || url.href === location.href) return null;
+    return url.href;
   }
 
-  async function turn(direction) {
-    const button = pageButton(direction);
-    if (!button || button.disabled || button.classList.contains("is-disabled")) return false;
-    const first = rows()[0]?.name;
-    button.click();
-    await waitFor(() => rows()[0]?.name !== first, 15000, "导出列表翻页超时。");
-    return true;
-  }
-
-  async function firstPage() {
-    for (let index = 0; index < 30 && await turn("prev"); index++);
-  }
-
-  async function scan() {
-    if (!location.pathname.includes("/v2/export-log")) throw new Error("没有打开「我的导出」页面。");
+  async function readPage() {
+    if (location.pathname !== "/v2/export-log") throw new Error("没有打开「我的导出」页面。");
     stopRequested = false;
     await waitFor(() => rows().length || document.body.innerText.includes("暂无数据"), 30000, "导出列表没有加载。");
-    await firstPage();
-    const all = new Map();
-    for (let page = 0; page < 30; page++) {
-      for (const row of rows()) all.set(row.name, { ...row, page });
-      chrome.runtime.sendMessage({ type: "exportScanProgress", pages: page + 1, count: all.size }).catch(() => {});
-      if (!await turn("next")) break;
-    }
-    return [...all.values()];
+    return { items: rows(), nextUrl: nextPageUrl(), pageUrl: location.href };
   }
 
-  async function download(name, page) {
+  async function download(name) {
     stopRequested = false;
-    await firstPage();
-    for (let index = 0; index < page; index++) {
-      if (!await turn("next")) throw new Error(`找不到导出列表第 ${page + 1} 页。`);
-    }
-    const row = [...document.querySelectorAll(".el-table__row, tbody tr")]
+    await waitFor(() => rows().length || document.body.innerText.includes("暂无数据"), 30000, "导出列表没有加载。");
+    const row = [...document.querySelectorAll(".el-table__row, table tbody tr")]
       .find((element) => (element.innerText || "").includes(name));
-    if (!row) throw new Error(`找不到导出记录 ${name}。`);
+    if (!row) throw new Error(`当前页找不到导出记录 ${name}。`);
     if (!(row.innerText || "").includes("已完成")) throw new Error(`${name} 尚未生成完成。`);
-    const lastCell = [...row.querySelectorAll("td")].at(-1) || row;
-    const button = lastCell.querySelector('[title*="下载"], [aria-label*="下载"], [class*="download"], [class*="Download"], a, button, i, span');
-    if (!button) throw new Error(`找不到 ${name} 的下载按钮。`);
-    button.click();
+    const link = row.querySelector('td:last-child a.download-excel[href]');
+    if (!link) throw new Error(`找不到 ${name} 的下载链接。`);
+    link.click();
     return { clicked: true };
   }
 
@@ -83,12 +63,12 @@ if (!globalThis.__sellerSpriteExportLogLoaded) {
       respond({ stopped: true });
       return;
     }
-    if (message?.type === "scanExports") {
-      scan().then((items) => respond({ items })).catch((error) => respond({ error: error.message }));
+    if (message?.type === "readExportPage") {
+      readPage().then(respond).catch((error) => respond({ error: error.message }));
       return true;
     }
     if (message?.type === "downloadExport") {
-      download(message.name, message.page)
+      download(message.name)
         .then(respond)
         .catch((error) => respond({ error: error.message }));
       return true;
