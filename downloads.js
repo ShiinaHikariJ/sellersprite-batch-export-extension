@@ -1,0 +1,315 @@
+const EXPORT_LOG_URL = "https://www.sellersprite.com/v2/export-log";
+let exportTabId = null;
+let downloadRunning = false;
+let pendingDownload = null;
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.type === "exportScanProgress" && downloadRunning) {
+    setStatus(`正在扫描「我的导出」：第 ${message.pages} 页，已找到 ${message.count} 条查竞品记录……`);
+  }
+});
+
+function downloadFolder(raw) {
+  const parts = raw.replaceAll("\\", "/").split("/").map((part) => part.trim()).filter(Boolean);
+  if (!parts.length || parts.some((part) => part === "." || part === ".." || /[<>:"|?*]/.test(part))) {
+    throw new Error("下载子文件夹只能填写 Chrome 下载目录下的相对路径，不能填磁盘盘符或 ..。");
+  }
+  return parts.join("/");
+}
+
+async function waitExportTab(tabId) {
+  const deadline = Date.now() + 45000;
+  while (Date.now() < deadline) {
+    if (stopRequested) throw new Error("已终止。");
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.status === "complete") {
+      if (!tab.url?.includes("/v2/export-log")) throw new Error("「我的导出」没有打开，请确认已登录卖家精灵。");
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["export-log.js"] });
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  throw new Error("「我的导出」页面加载超时。");
+}
+
+async function ensureExportTab() {
+  if (exportTabId !== null) {
+    try { await chrome.tabs.get(exportTabId); return exportTabId; }
+    catch { exportTabId = null; }
+  }
+  const tab = await chrome.tabs.create({ url: EXPORT_LOG_URL, active: false });
+  exportTabId = tab.id;
+  await waitExportTab(exportTabId);
+  return exportTabId;
+}
+
+async function closeExportTab() {
+  if (exportTabId === null) return;
+  const tabId = exportTabId;
+  exportTabId = null;
+  await chrome.tabs.remove(tabId).catch(() => {});
+}
+
+async function scanExportRows() {
+  const tabId = await ensureExportTab();
+  const loaded = new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(new Error("「我的导出」刷新超时。"));
+    }, 45000);
+    function listener(updatedTabId, change) {
+      if (updatedTabId !== tabId || change.status !== "complete") return;
+      clearTimeout(timeout);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    }
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+  await chrome.tabs.reload(tabId);
+  await loaded;
+  await waitExportTab(tabId);
+  const result = await chrome.tabs.sendMessage(tabId, { type: "scanExports" });
+  if (result?.error) throw new Error(result.error);
+  if (!Array.isArray(result?.items)) throw new Error("无法读取「我的导出」列表。");
+  return result.items;
+}
+
+function batchKey(tasks) {
+  return tasks.map((task) => task.id).join("\n");
+}
+
+async function prepareDownloadBatch(tasks, rawFolder) {
+  const folder = downloadFolder(rawFolder);
+  const key = batchKey(tasks);
+  const { downloadBatch: old } = await chrome.storage.local.get("downloadBatch");
+  if (old?.key === key) {
+    old.folder = folder;
+    await chrome.storage.local.set({ downloadBatch: old });
+    return old;
+  }
+  setStatus("正在记录「我的导出」现有文件，稍后只下载本次新增的文件……");
+  downloadRunning = true;
+  let rows;
+  try { rows = await scanExportRows(); }
+  finally { downloadRunning = false; }
+  const batch = {
+    key, folder, startedAt: new Date().toISOString(),
+    baseline: rows.map((row) => row.name), downloaded: {},
+  };
+  await chrome.storage.local.set({ downloadBatch: batch });
+  return batch;
+}
+
+chrome.downloads.onCreated.addListener((item) => {
+  if (pendingDownload && pendingDownload.id === null) pendingDownload.id = item.id;
+});
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  const pending = pendingDownload;
+  if (!pending || (pending.id !== null && pending.id !== item.id)) {
+    suggest();
+    return;
+  }
+  pending.id = item.id;
+  const original = item.filename.split(/[\\/]/).at(-1);
+  const extension = original.match(/\.(xlsx|xls|csv|zip|txt)$/i)?.[0] || ".xlsx";
+  const filename = `${pending.folder}/${pending.name}${extension}`;
+  pending.routed = true;
+  pending.filename = filename;
+  suggest({ filename, conflictAction: "uniquify" });
+});
+
+chrome.downloads.onChanged.addListener((change) => {
+  const pending = pendingDownload;
+  if (!pending || pending.id !== change.id) return;
+  if (change.state?.current === "complete") {
+    pending.routed
+      ? pending.resolve(pending.filename)
+      : pending.reject(new Error("下载已完成，但 Chrome 未将文件保存到指定子文件夹。"));
+  } else if (change.state?.current === "interrupted") {
+    pending.reject(new Error("Chrome 下载中断。"));
+  }
+});
+
+async function downloadOne(row, folder) {
+  if (stopRequested) throw new Error("已终止。");
+  const tabId = await ensureExportTab();
+  let resolveDownload;
+  let rejectDownload;
+  const completion = new Promise((resolve, reject) => {
+    resolveDownload = resolve;
+    rejectDownload = reject;
+  });
+  const pending = {
+    name: row.name, folder, id: null, routed: false,
+    resolve: resolveDownload, reject: rejectDownload,
+  };
+  pendingDownload = pending;
+  const timeout = setTimeout(() => rejectDownload(new Error(`${row.name} 没有触发 Chrome 下载。`)), 120000);
+  try {
+    const response = await chrome.tabs.sendMessage(tabId, { type: "downloadExport", name: row.name, page: row.page });
+    if (response?.error || !response?.clicked) throw new Error(response?.error || "没有点击到下载按钮。");
+    return await completion;
+  } finally {
+    clearTimeout(timeout);
+    if (pendingDownload === pending) pendingDownload = null;
+  }
+}
+
+function expectedExports(tasks, records, batch) {
+  const counts = new Map();
+  for (const task of tasks) {
+    const record = records[task.id];
+    if (record?.status === "submitted" && record.updatedAt >= batch.startedAt) {
+      counts.set(task.month, (counts.get(task.month) || 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function exportMonth(name) {
+  if (name.includes("Last-30-days")) return RECENT;
+  const match = name.match(/Competitor-US-(\d{4})\.(\d{2})-/i);
+  return match ? `${match[1]}-${match[2]}` : null;
+}
+
+async function runDownloads(tasks, batch) {
+  downloadRunning = true;
+  try {
+    const records = await chrome.storage.local.get(tasks.map((task) => task.id));
+    const counts = expectedExports(tasks, records, batch);
+    const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
+    if (!total) {
+      setStatus("本次没有新提交的导出文件。已有的历史文件请到「我的导出」下载。");
+      return;
+    }
+    const baseline = new Set(batch.baseline);
+    const deadline = Date.now() + 20 * 60 * 1000;
+    while (!stopRequested && Date.now() < deadline) {
+      const rows = await scanExportRows();
+      const selected = [];
+      for (const [month, count] of counts) {
+        const candidates = rows
+          .filter((row) => !baseline.has(row.name) && exportMonth(row.name) === month)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        selected.push(...candidates.slice(0, count));
+      }
+      for (const row of selected) {
+        if (stopRequested) break;
+        if (!row.complete || batch.downloaded[row.name]) continue;
+        setStatus(`正在下载 ${row.name} 到 Chrome 下载目录/${batch.folder}……`);
+        const filename = await downloadOne(row, batch.folder);
+        batch.downloaded[row.name] = filename;
+        await chrome.storage.local.set({ downloadBatch: batch });
+      }
+      const done = selected.filter((row) => batch.downloaded[row.name]).length;
+      if (selected.length >= total && done >= total) {
+        setStatus(`全部完成：已提交 ${total} 个新导出，已下载 ${done} 个文件到 Chrome 下载目录/${batch.folder}。`);
+        return;
+      }
+      setStatus(`等待后台生成文件：本次 ${total} 个导出，已找到 ${selected.length} 个，已下载 ${done} 个。`);
+      for (let second = 0; second < 15 && !stopRequested; second++) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+    if (!stopRequested) throw new Error("已等待 20 分钟，仍有文件未生成。稍后点击「继续下载已提交文件」。");
+  } finally {
+    downloadRunning = false;
+  }
+}
+
+function stopDownloadFlow() {
+  if (!downloadRunning) return false;
+  if (exportTabId !== null) chrome.tabs.sendMessage(exportTabId, { type: "stopExportScan" }).catch(() => {});
+  if (pendingDownload && pendingDownload.id !== null) chrome.downloads.cancel(pendingDownload.id).catch(() => {});
+  return true;
+}
+
+resumeDownloadsButton.addEventListener("click", async () => {
+  if (running) return;
+  let tasks;
+  try { tasks = buildTasks(); }
+  catch (error) { setStatus(error.message); return; }
+  const { downloadBatch: batch } = await chrome.storage.local.get("downloadBatch");
+  if (!batch || batch.key !== batchKey(tasks)) {
+    setStatus("这组任务还没有自动下载记录。此前提交的文件可点「选择此前的导出文件」。");
+    return;
+  }
+  try {
+    batch.folder = downloadFolder(folderField.value);
+    await chrome.storage.local.set({ downloadBatch: batch });
+    stopRequested = false;
+    toggleControls(true);
+    downloadRunning = true;
+    await runDownloads(tasks, batch);
+  } catch (error) {
+    setStatus(stopRequested ? "已终止下载。" : error.message);
+  } finally {
+    downloadRunning = false;
+    toggleControls(false);
+    await closeExportTab();
+  }
+});
+
+document.getElementById("show-history").addEventListener("click", async () => {
+  if (running) return;
+  try {
+    const tasks = buildTasks();
+    const months = new Set(tasks.map((task) => task.month));
+    stopRequested = false;
+    toggleControls(true);
+    downloadRunning = true;
+    setStatus("正在读取「我的导出」记录……");
+    const rows = (await scanExportRows()).filter((row) => row.complete && months.has(exportMonth(row.name)));
+    const list = document.getElementById("historical-list");
+    list.replaceChildren();
+    for (const row of rows) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.exportName = row.name;
+      const text = document.createElement("span");
+      text.textContent = `${row.createdAt} · ${row.name}`;
+      label.append(checkbox, text);
+      list.append(label);
+    }
+    document.getElementById("historical-downloads").hidden = false;
+    setStatus(rows.length ? `找到 ${rows.length} 条对应月份的已完成导出。请勾选本次需要的文件。` : "对应月份没有已完成的导出文件。");
+  } catch (error) {
+    setStatus(stopRequested ? "已终止。" : error.message);
+  } finally {
+    downloadRunning = false;
+    toggleControls(false);
+    await closeExportTab();
+  }
+});
+
+document.getElementById("download-selected").addEventListener("click", async () => {
+  if (running) return;
+  const names = [...document.querySelectorAll("#historical-list input:checked")].map((input) => input.exportName);
+  if (!names.length) { setStatus("请先勾选要下载的文件。"); return; }
+  try {
+    const folder = downloadFolder(folderField.value);
+    stopRequested = false;
+    toggleControls(true);
+    downloadRunning = true;
+    const rows = await scanExportRows();
+    const byName = new Map(rows.map((row) => [row.name, row]));
+    let done = 0;
+    for (const name of names) {
+      if (stopRequested) break;
+      const row = byName.get(name);
+      if (!row?.complete) throw new Error(`${name} 当前找不到或尚未完成。`);
+      setStatus(`正在下载 ${name}（${done + 1}/${names.length}）……`);
+      await downloadOne(row, folder);
+      done++;
+    }
+    setStatus(stopRequested ? `已终止，已下载 ${done}/${names.length} 个文件。` : `已下载 ${done} 个文件到 Chrome 下载目录/${folder}。`);
+  } catch (error) {
+    setStatus(stopRequested ? "已终止下载。" : error.message);
+  } finally {
+    downloadRunning = false;
+    toggleControls(false);
+    await closeExportTab();
+  }
+});

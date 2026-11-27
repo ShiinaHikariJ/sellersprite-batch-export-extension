@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>卖家精灵批量导出</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="dashboard.js" defer></script>
+    <script src="downloads.js" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div>
+          <h1>卖家精灵批量导出</h1>
+          <p>按关键词、品牌与月份查询，逐项提交到「我的导出」</p>
+        </div>
+        <button id="open-site" class="text-button" type="button">打开查竞品页面 ↗</button>
+      </header>
+
+      <section class="card form-card" aria-label="批量查询设置">
+        <label class="field-label" for="keywords">关键词（可留空，仅按品牌查询）</label>
+        <textarea id="keywords" rows="6" placeholder="smart light bar | tv light bar | rgb light bar&#10;monitor backlight&#10;led bar lights"></textarea>
+        <p class="help">同一行横着写多个关键词（用 |、逗号或分号隔开）＝合在一起查询一次；换行竖着写＝每行单独查询。每行最多 20 个关键词。</p>
+
+        <div class="filter-row">
+          <label class="brand-field"><span class="field-label">品牌（可选）</span><input id="brand" type="text" placeholder="例如 Govee"></label>
+          <label class="variants-option"><input id="include-variants" type="checkbox"> 勾选「展示所有变体」</label>
+        </div>
+
+        <div class="date-row">
+          <label><span class="field-label">开始月份</span><input id="start-month" type="month"></label>
+          <label><span class="field-label">结束月份</span><input id="end-month" type="month"></label>
+          <label class="recent-option"><input id="include-recent" type="checkbox"> 加上最近30天</label>
+        </div>
+
+        <label class="field-label folder-label" for="download-folder">下载子文件夹</label>
+        <input id="download-folder" type="text" placeholder="卖家精灵批量导出/2026-11-25">
+        <p class="help">文件保存在 Chrome 默认下载位置下的这个子文件夹。支持用 / 分隔多级目录。</p>
+
+
+        <div class="actions">
+          <button id="precheck" class="secondary" type="button">预检查第一项</button>
+          <button id="start" class="primary" type="button">开始批量导出</button>
+          <button id="pause" class="secondary" type="button" disabled>完成当前项后暂停</button>
+          <button id="stop" class="secondary" type="button">立即终止</button>
+          <button id="resume-downloads" class="secondary" type="button">继续下载已提交文件</button>
+          <button id="show-history" class="secondary" type="button">选择此前的导出文件</button>
+        </div>
+        <p class="help">预检查会查询并核对选项，不会提交导出。批量运行期间请保持本页打开。</p>
+      </section>
+
+      <section class="card status-card" aria-live="polite">
+        <div class="status-top"><h2>运行进度</h2><span id="summary">尚未开始</span></div>
+        <p id="status">请先在 Chrome 登录卖家精灵，再设置关键词和月份。</p>
+        <progress id="progress" max="1" value="0"></progress>
+        <div id="tasks" class="task-list"></div>
+        <div id="historical-downloads" class="historical-downloads" hidden>
+          <h3>选择此前的导出文件</h3>
+          <p class="help">导出列表没有关键词；请按月份和生成时间勾选要下载的记录。</p>
+          <div id="historical-list"></div>
+          <button id="download-selected" class="secondary" type="button">下载选中项</button>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

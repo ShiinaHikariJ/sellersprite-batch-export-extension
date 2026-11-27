@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "卖家精灵批量导出",
+  "version": "0.1.7",
+  "description": "在已登录的卖家精灵查竞品页面，按关键词和月份逐项提交后台导出。",
+  "permissions": ["storage", "tabs", "scripting", "downloads"],
+  "host_permissions": ["https://www.sellersprite.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.sellersprite.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.sellersprite.com/v2/export-log*"],
+      "js": ["export-log.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "打开卖家精灵批量导出"
+  }
+}
