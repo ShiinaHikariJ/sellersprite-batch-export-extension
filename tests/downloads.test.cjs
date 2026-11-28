@@ -214,3 +214,43 @@ test("下载已勾选的历史记录时找到目标就停止翻页", async () =>
   assert.equal(rows.length, 1);
   assert.deepEqual(Array.from(context.testVisited), [first]);
 });
+
+test("开始前导出列表读取失败仍创建批次并继续查询", async () => {
+  const { context } = harness();
+  let saved;
+  context.stopRequested = false;
+  context.setStatus = () => {};
+  context.chrome.storage = { local: {
+    async get() { return {}; },
+    async set(value) { saved = value.downloadBatch; },
+  } };
+  vm.runInContext('scanExportRows = async () => { throw new Error("导出列表没有加载。"); };', context);
+  const batch = await vm.runInContext('prepareDownloadBatch([{id:"a"}], "卖家精灵/测试")', context);
+  assert.equal(batch.baselineComplete, false);
+  assert.deepEqual(Array.from(batch.baseline), []);
+  assert.equal(saved, batch);
+});
+
+test("下载阶段导出列表临时失败会重试", async () => {
+  const { context } = harness();
+  const statuses = [];
+  context.stopRequested = false;
+  context.setStatus = (value) => statuses.push(value);
+  context.chrome.storage = { local: {
+    async get() { return { a: { status: "submitted", updatedAt: "2026-11-28T08:01:00.000Z" } }; },
+    async set() {},
+  } };
+  context.sampleBatch = { startedAt: "2026-11-28T08:00:00.000Z", baseline: [], baselineComplete: true, folder: "卖家精灵/测试", downloaded: {} };
+  context.sampleTasks = [{ id: "a", month: "2025-01", keyword: "smart light bar" }];
+  context.setTimeout = (callback) => { queueMicrotask(callback); return 1; };
+  vm.runInContext(`let scanCalls = 0;
+    scanExportRows = async () => {
+      if (++scanCalls === 1) throw new Error("导出列表没有加载。");
+      return [{name:"Competitor-US-2025.01-123",createdAt:"2026-11-28 16:02",complete:true,pageUrl:"https://www.sellersprite.com/v2/export-log"}];
+    };
+    downloadOne = async () => "卖家精灵/测试/file.xlsx";`, context);
+  await vm.runInContext('runDownloads(sampleTasks, sampleBatch)', context);
+  assert.equal(vm.runInContext('scanCalls', context), 2);
+  assert.ok(statuses.some((value) => value.includes("15 秒后重试")));
+  assert.equal(Object.keys(context.sampleBatch.downloaded).length, 1);
+});

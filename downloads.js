@@ -112,7 +112,7 @@ async function navigateExportTab(tabId, url, refresh = false) {
   await waitExportTab(tabId, target.href);
 }
 
-async function scanExportRows({ since = null, wantedNames = null } = {}) {
+async function scanExportRows({ since = null, wantedNames = null, readTimeoutMs = 30000 } = {}) {
   const tabId = await ensureExportTab();
   await navigateExportTab(tabId, EXPORT_LOG_URL, true);
   const all = new Map();
@@ -124,7 +124,7 @@ async function scanExportRows({ since = null, wantedNames = null } = {}) {
     if (visited.has(url)) throw new Error("导出列表分页出现循环。");
     visited.add(url);
     if (page) await navigateExportTab(tabId, url);
-    const result = await chrome.tabs.sendMessage(tabId, { type: "readExportPage" });
+    const result = await chrome.tabs.sendMessage(tabId, { type: "readExportPage", timeoutMs: readTimeoutMs });
     if (result?.error) throw new Error(result.error);
     if (!Array.isArray(result?.items) || result.pageUrl !== url) throw new Error("无法读取「我的导出」当前页。");
     for (const row of result.items) all.set(row.name, { ...row, page, pageUrl: url });
@@ -153,12 +153,19 @@ async function prepareDownloadBatch(tasks, rawFolder) {
   setStatus("正在记录「我的导出」现有文件，稍后只下载本次新增的文件……");
   downloadRunning = true;
   const startedAt = new Date().toISOString();
-  let rows;
-  try { rows = await scanExportRows({ since: startedAt }); }
+  let rows = [];
+  let baselineComplete = false;
+  try {
+    rows = await scanExportRows({ since: startedAt, readTimeoutMs: 10000 });
+    baselineComplete = true;
+  } catch (error) {
+    if (stopRequested) throw error;
+    setStatus(`导出列表暂时无法读取，先继续查询；提交后会重试下载。${error.message}`);
+  }
   finally { downloadRunning = false; }
   const batch = {
     key, folder, startedAt,
-    baseline: rows.map((row) => row.name), baselineComplete: true, downloaded: {},
+    baseline: rows.map((row) => row.name), baselineComplete, downloaded: {},
   };
   await chrome.storage.local.set({ downloadBatch: batch });
   return batch;
@@ -285,11 +292,21 @@ async function runDownloads(tasks, batch) {
     const baseline = new Set(batch.baseline);
     const deadline = Date.now() + 20 * 60 * 1000;
     while (!stopRequested && Date.now() < deadline) {
-      const rows = await scanExportRows({ since: batch.startedAt });
+      let rows;
+      try {
+        rows = await scanExportRows({ since: batch.startedAt });
+      } catch (error) {
+        if (stopRequested) throw error;
+        setStatus(`导出列表暂时无法读取，15 秒后重试。已提交的查询不会重复导出。${error.message}`);
+        for (let second = 0; second < 15 && !stopRequested; second++) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        continue;
+      }
       if (!batch.baselineComplete) {
         const minute = batchStartedMinute(batch);
         if (rows.some((row) => !baseline.has(row.name) && row.createdAt === minute && counts.has(exportMonth(row.name)))) {
-          throw new Error("旧版只记录了第一页；开始时同一分钟的文件无法安全区分。请用「选择此前的导出文件」手动勾选下载。");
+          throw new Error("开始时未能完整读取旧记录；同一分钟的文件无法安全区分。请用「选择此前的导出文件」核对后手动勾选下载。");
         }
       }
       const selected = [];

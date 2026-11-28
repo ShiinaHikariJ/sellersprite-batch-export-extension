@@ -6,27 +6,31 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "export-log.js"), "utf8");
 
-function harness({ page = 0, disabled = false, empty = false, otherSource = false } = {}) {
+function harness({ page = 0, disabled = false, empty = false, otherSource = false, alternateTable = false } = {}) {
   let listener;
   let clicks = 0;
   const name = `Competitor-US-2025.01-${100 + page * 10}`;
   const row = {
     innerText: `${otherSource ? "Other-Export-123 其他来源" : `${name} 查竞品`} 2026-11-25 15:08 已完成`,
     querySelector(selector) {
-      if (selector === 'td:last-child a.download-excel[href]') return { click() { clicks++; } };
+      if (selector.includes('a.download-excel[href]')) return { click() { clicks++; } };
       return null;
     },
   };
+  const nameElement = { innerText: name, parentElement: row };
   const link = {
     href: `https://www.sellersprite.com/v2/export-log?startIndex=${(page + 1) * 10}&pageSize=10`,
     closest() { return disabled ? {} : null; },
   };
   const context = {
     document: {
-      body: { innerText: empty ? "当前暂无导出记录！" : "我的导出" },
-      querySelectorAll(selector) { return selector === ".el-table__row, table tbody tr" && !empty ? [row] : []; },
+      body: { innerText: empty ? "当前暂无导出记录！" : alternateTable ? row.innerText : "我的导出" },
+      querySelectorAll(selector) {
+        if (selector === "*" && alternateTable) return [nameElement];
+        return selector.includes(".el-table__row") && !alternateTable && !empty ? [row] : [];
+      },
       querySelector(selector) {
-        if (selector === 'table.table-condition-search tbody, .el-table__body tbody') return empty ? null : {};
+        if (selector.includes('table.table-condition-search tbody')) return empty || alternateTable ? null : {};
         return selector === '.pagination a[aria-label="Next"]' && !empty ? link : null;
       },
     },
@@ -73,4 +77,12 @@ test("当前页只有其他来源记录时也能正常读取", async () => {
   assert.equal(result.items.length, 0);
   assert.equal(result.rawCount, 1);
   assert.equal(result.oldestCreatedAt, "2026-11-25 15:08");
+});
+
+test("表格使用其他结构但已有记录时不等待超时", async () => {
+  const page = harness({ alternateTable: true });
+  const result = await page.send({ type: "readExportPage", timeoutMs: 1 });
+  assert.equal(result.items[0].name, page.name);
+  assert.equal(result.rawCount, 1);
+  assert.equal((await page.send({ type: "downloadExport", name: page.name })).clicked, true);
 });
