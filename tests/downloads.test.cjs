@@ -163,3 +163,54 @@ test("扫描第二页后能回到第二页下载第 11 条", async () => {
   const saved = await vm.runInContext('downloadOne(sampleRow, "卖家精灵/测试")', Object.assign(context, { sampleRow: rows[10] }));
   assert.equal(saved, `卖家精灵/测试/${rows1[0].name}.xlsx`);
 });
+
+function scanHarness(pages) {
+  const { context } = harness();
+  const firstUrl = "https://www.sellersprite.com/v2/export-log";
+  context.activeUrl = firstUrl;
+  context.testVisited = [];
+  context.stopRequested = false;
+  context.setStatus = () => {};
+  context.chrome.tabs = { async sendMessage() { return pages[context.activeUrl]; } };
+  vm.runInContext(`ensureExportTab = async () => 7;
+    navigateExportTab = async (_tabId, url) => { activeUrl = url; testVisited.push(url); };`, context);
+  return { context, firstUrl };
+}
+
+test("最后跳到空白页时结束扫描，保留已找到的记录", async () => {
+  const first = "https://www.sellersprite.com/v2/export-log";
+  const empty = `${first}?startIndex=10&pageSize=10`;
+  const beyond = `${first}?startIndex=20&pageSize=10`;
+  const { context } = scanHarness({
+    [first]: { items: [{ name: "Competitor-US-2025.01-100" }], rawCount: 10, nextUrl: empty, pageUrl: first },
+    [empty]: { items: [], rawCount: 0, nextUrl: beyond, pageUrl: empty },
+  });
+  const rows = await vm.runInContext("scanExportRows()", context);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(Array.from(context.testVisited), [first, empty]);
+});
+
+test("自动下载扫描遇到早于本批次的记录就停止", async () => {
+  const first = "https://www.sellersprite.com/v2/export-log";
+  const older = `${first}?startIndex=10&pageSize=10`;
+  const { context } = scanHarness({
+    [first]: { items: [{ name: "Competitor-US-2025.01-100" }], rawCount: 10, oldestCreatedAt: "2026-11-27 15:59", nextUrl: older, pageUrl: first },
+  });
+  context.sampleSince = new Date(2026, 10, 27, 16, 0, 0).toISOString();
+  const rows = await vm.runInContext("scanExportRows({since:sampleSince})", context);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(Array.from(context.testVisited), [first]);
+});
+
+test("下载已勾选的历史记录时找到目标就停止翻页", async () => {
+  const first = "https://www.sellersprite.com/v2/export-log";
+  const later = `${first}?startIndex=10&pageSize=10`;
+  const name = "Competitor-US-2025.01-100";
+  const { context } = scanHarness({
+    [first]: { items: [{ name }], rawCount: 10, nextUrl: later, pageUrl: first },
+  });
+  context.sampleNames = new Set([name]);
+  const rows = await vm.runInContext("scanExportRows({wantedNames:sampleNames})", context);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(Array.from(context.testVisited), [first]);
+});

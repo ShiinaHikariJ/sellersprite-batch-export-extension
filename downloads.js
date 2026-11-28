@@ -112,11 +112,12 @@ async function navigateExportTab(tabId, url, refresh = false) {
   await waitExportTab(tabId, target.href);
 }
 
-async function scanExportRows() {
+async function scanExportRows({ since = null, wantedNames = null } = {}) {
   const tabId = await ensureExportTab();
   await navigateExportTab(tabId, EXPORT_LOG_URL, true);
   const all = new Map();
   const visited = new Set();
+  const cutoffMinute = since ? batchStartedMinute({ startedAt: since }) : null;
   let url = EXPORT_LOG_URL;
   for (let page = 0; page < 30; page++) {
     if (stopRequested) throw new Error("已终止。");
@@ -128,7 +129,9 @@ async function scanExportRows() {
     if (!Array.isArray(result?.items) || result.pageUrl !== url) throw new Error("无法读取「我的导出」当前页。");
     for (const row of result.items) all.set(row.name, { ...row, page, pageUrl: url });
     setStatus(`正在扫描「我的导出」：第 ${page + 1} 页，已找到 ${all.size} 条查竞品记录……`);
-    if (!result.nextUrl) return [...all.values()];
+    if (!result.nextUrl || result.rawCount === 0 ||
+      (cutoffMinute && result.oldestCreatedAt && result.oldestCreatedAt < cutoffMinute) ||
+      (wantedNames && [...wantedNames].every((name) => all.has(name)))) return [...all.values()];
     url = result.nextUrl;
   }
   throw new Error("导出列表超过 30 页，请缩小范围后重试。");
@@ -149,11 +152,12 @@ async function prepareDownloadBatch(tasks, rawFolder) {
   }
   setStatus("正在记录「我的导出」现有文件，稍后只下载本次新增的文件……");
   downloadRunning = true;
+  const startedAt = new Date().toISOString();
   let rows;
-  try { rows = await scanExportRows(); }
+  try { rows = await scanExportRows({ since: startedAt }); }
   finally { downloadRunning = false; }
   const batch = {
-    key, folder, startedAt: new Date().toISOString(),
+    key, folder, startedAt,
     baseline: rows.map((row) => row.name), baselineComplete: true, downloaded: {},
   };
   await chrome.storage.local.set({ downloadBatch: batch });
@@ -281,7 +285,7 @@ async function runDownloads(tasks, batch) {
     const baseline = new Set(batch.baseline);
     const deadline = Date.now() + 20 * 60 * 1000;
     while (!stopRequested && Date.now() < deadline) {
-      const rows = await scanExportRows();
+      const rows = await scanExportRows({ since: batch.startedAt });
       if (!batch.baselineComplete) {
         const minute = batchStartedMinute(batch);
         if (rows.some((row) => !baseline.has(row.name) && row.createdAt === minute && counts.has(exportMonth(row.name)))) {
@@ -403,7 +407,7 @@ document.getElementById("download-selected").addEventListener("click", async () 
     stopRequested = false;
     toggleControls(true);
     downloadRunning = true;
-    const rows = await scanExportRows();
+    const rows = await scanExportRows({ wantedNames: new Set(names) });
     const byName = new Map(rows.map((row) => [row.name, row]));
     let done = 0;
     for (const name of names) {

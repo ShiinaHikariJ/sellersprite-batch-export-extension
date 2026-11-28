@@ -6,12 +6,12 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "export-log.js"), "utf8");
 
-function harness({ page = 0, disabled = false } = {}) {
+function harness({ page = 0, disabled = false, empty = false, otherSource = false } = {}) {
   let listener;
   let clicks = 0;
   const name = `Competitor-US-2025.01-${100 + page * 10}`;
   const row = {
-    innerText: `${name} 查竞品 2026-11-25 15:08 已完成`,
+    innerText: `${otherSource ? "Other-Export-123 其他来源" : `${name} 查竞品`} 2026-11-25 15:08 已完成`,
     querySelector(selector) {
       if (selector === 'td:last-child a.download-excel[href]') return { click() { clicks++; } };
       return null;
@@ -23,9 +23,12 @@ function harness({ page = 0, disabled = false } = {}) {
   };
   const context = {
     document: {
-      body: { innerText: "我的导出" },
-      querySelectorAll(selector) { return selector === ".el-table__row, table tbody tr" ? [row] : []; },
-      querySelector(selector) { return selector === '.pagination a[aria-label="Next"]' ? link : null; },
+      body: { innerText: empty ? "当前暂无导出记录！" : "我的导出" },
+      querySelectorAll(selector) { return selector === ".el-table__row, table tbody tr" && !empty ? [row] : []; },
+      querySelector(selector) {
+        if (selector === 'table.table-condition-search tbody, .el-table__body tbody') return empty ? null : {};
+        return selector === '.pagination a[aria-label="Next"]' && !empty ? link : null;
+      },
     },
     location: {
       pathname: "/v2/export-log",
@@ -54,4 +57,20 @@ test("最后一页的下一页控件禁用时停止扫描", async () => {
   const page = harness({ page: 1, disabled: true });
   const result = await page.send({ type: "readExportPage" });
   assert.equal(result.nextUrl, null);
+});
+
+test("网站显示当前暂无导出记录时返回空页，不等待超时", async () => {
+  const page = harness({ empty: true });
+  const result = await page.send({ type: "readExportPage" });
+  assert.equal(result.items.length, 0);
+  assert.equal(result.rawCount, 0);
+  assert.equal(result.nextUrl, null);
+});
+
+test("当前页只有其他来源记录时也能正常读取", async () => {
+  const page = harness({ otherSource: true });
+  const result = await page.send({ type: "readExportPage" });
+  assert.equal(result.items.length, 0);
+  assert.equal(result.rawCount, 1);
+  assert.equal(result.oldestCreatedAt, "2026-11-25 15:08");
 });
